@@ -2117,7 +2117,7 @@ impl Connection {
                 // Return early if the stream was reset, to avoid returning
                 // a Finished event later as well.
                 Err(Error::TransportError(crate::Error::StreamReset(e))) => {
-                    self.remove_local_finished_stream(s);
+                    self.remove_finished_stream(conn, s);
 
                     return Ok((s, Event::Reset(e)));
                 },
@@ -2914,9 +2914,16 @@ impl Connection {
         }
     }
 
-    fn remove_local_finished_stream(&mut self, stream_id: u64) {
+    fn remove_finished_stream<F: BufFactory>(
+        &mut self, conn: &super::Connection<F>, stream_id: u64,
+    ) {
         if let hash_map::Entry::Occupied(stream) = self.streams.entry(stream_id) {
-            if stream.get().local_finished() {
+            // Drop the stream once it's done: either we've finished sending
+            // or the transport collected it (e.g. a peer reset). Without the
+            // is_collected() arm, a reset-before-finish stream leaks.
+            if stream.get().local_finished() ||
+                conn.streams.is_collected(stream_id)
+            {
                 stream.remove();
             }
         }
@@ -2927,7 +2934,7 @@ impl Connection {
     ) -> Option<(u64, Event)> {
         let finished = self.finished_streams.pop_front()?;
 
-        self.remove_local_finished_stream(finished);
+        self.remove_finished_stream(conn, finished);
 
         if conn.stream_readable(finished) {
             // The stream is finished, but is still readable, it may indicate
@@ -7716,6 +7723,44 @@ mod tests {
         );
 
         assert_eq!(s.poll_server(), Err(Error::Done));
+    }
+
+    #[test]
+    /// A stream reset by the peer before the local side finishes must not leak
+    /// its H3 stream state: the entry should be gone once the stream is done.
+    fn reset_stream_before_local_finish_frees_h3_state() {
+        let mut s = Session::new().unwrap();
+        s.handshake().unwrap();
+
+        let init_streams_server = s.server.streams.len();
+
+        // Client sends a request without fin. The server has not produced a
+        // response, so the server's local send direction is not finished.
+        let (stream, req) = s.send_request(false).unwrap();
+        let ev_headers = Event::Headers {
+            list: req,
+            more_frames: true,
+        };
+        assert_eq!(s.poll_server(), Ok((stream, ev_headers)));
+        assert_eq!(s.poll_server(), Err(Error::Done));
+
+        // Client resets the stream in both directions.
+        s.pipe
+            .client
+            .stream_shutdown(stream, crate::Shutdown::Write, 0x100)
+            .unwrap();
+        s.pipe
+            .client
+            .stream_shutdown(stream, crate::Shutdown::Read, 0x100)
+            .unwrap();
+        s.advance().ok();
+
+        assert_eq!(s.poll_server(), Ok((stream, Event::Reset(0x100))));
+        assert_eq!(s.poll_server(), Err(Error::Done));
+
+        // The HTTP/3 stream state must have been freed, even though the
+        // server's local side never finished.
+        assert_eq!(s.server.streams.len(), init_streams_server);
     }
 
     /// The client shuts down the stream's write direction, the server
